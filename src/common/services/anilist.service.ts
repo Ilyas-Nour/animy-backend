@@ -6,9 +6,34 @@ export class AnilistService {
   private readonly logger = new Logger(AnilistService.name);
   private readonly client: GraphQLClient;
   private readonly endpoint = "https://graphql.anilist.co";
+  private readonly inFlightRequests = new Map<string, Promise<any>>();
+  private rateLimitedUntil = 0;
+  private requestQueue: Promise<void> = Promise.resolve();
+  private lastRequestAt = 0;
+  private readonly minRequestIntervalMs = 400; // Pace requests to stay under 30/min burst
 
   constructor() {
     this.client = new GraphQLClient(this.endpoint);
+  }
+
+  private extractRetryAfterSeconds(error: any): number {
+    const headers = error?.response?.headers;
+    let raw: string | null = null;
+    if (headers && typeof headers.get === "function") {
+      raw = headers.get("retry-after");
+    } else if (headers && typeof headers === "object") {
+      raw = headers["retry-after"] ?? headers["Retry-After"] ?? null;
+    }
+    const parsed = raw ? parseInt(String(raw), 10) : NaN;
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 15;
+  }
+
+  private isRateLimitError(error: any): boolean {
+    return (
+      error?.response?.status === 429 ||
+      error?.response?.errors?.[0]?.status === 429 ||
+      String(error?.message || "").includes("Too Many Requests")
+    );
   }
 
   private async requestWithTimeout(
@@ -16,12 +41,90 @@ export class AnilistService {
     variables: any = {},
     timeoutMs = 8000,
   ) {
-    return Promise.race([
-      this.client.request(query, variables),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error("AniList Timeout")), timeoutMs),
-      ),
-    ]);
+    const dedupeKey = `${String(query)}::${JSON.stringify(variables || {})}`;
+    const existing = this.inFlightRequests.get(dedupeKey);
+    if (existing) {
+      return existing;
+    }
+
+    const execute = (async () => {
+      // Check active cooldown before queuing
+      const now = Date.now();
+      if (now < this.rateLimitedUntil) {
+        const remainingMs = this.rateLimitedUntil - now;
+        if (remainingMs > 3000) {
+          throw new HttpException(
+            `AniList rate limit cooldown (${Math.ceil(remainingMs / 1000)}s remaining)`,
+            HttpStatus.TOO_MANY_REQUESTS,
+          );
+        }
+        await new Promise((r) => setTimeout(r, remainingMs));
+      }
+
+      // Serialize & pace outgoing requests slightly to avoid burst 429s
+      const prev = this.requestQueue;
+      let release!: () => void;
+      this.requestQueue = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await prev;
+
+      try {
+        // Re-check cooldown after waiting in queue
+        const nowAfterQueue = Date.now();
+        if (nowAfterQueue < this.rateLimitedUntil) {
+          const remainingMs = this.rateLimitedUntil - nowAfterQueue;
+          if (remainingMs > 3000) {
+            throw new HttpException(
+              `AniList rate limit cooldown (${Math.ceil(remainingMs / 1000)}s remaining)`,
+              HttpStatus.TOO_MANY_REQUESTS,
+            );
+          }
+          await new Promise((r) => setTimeout(r, remainingMs));
+        }
+
+        const elapsed = Date.now() - this.lastRequestAt;
+        if (elapsed < this.minRequestIntervalMs) {
+          await new Promise((r) =>
+            setTimeout(r, this.minRequestIntervalMs - elapsed),
+          );
+        }
+        this.lastRequestAt = Date.now();
+
+        return await Promise.race([
+          this.client.request(query, variables),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("AniList Timeout")), timeoutMs),
+          ),
+        ]);
+      } catch (error: any) {
+        if (error instanceof HttpException) throw error;
+        if (this.isRateLimitError(error)) {
+          const retryAfter = this.extractRetryAfterSeconds(error);
+          this.rateLimitedUntil = Math.max(
+            this.rateLimitedUntil,
+            Date.now() + retryAfter * 1000,
+          );
+          this.logger.warn(
+            `AniList 429 Too Many Requests — cooling down for ${retryAfter}s`,
+          );
+          throw new HttpException(
+            "AniList rate limit exceeded",
+            HttpStatus.TOO_MANY_REQUESTS,
+          );
+        }
+        throw error;
+      } finally {
+        release();
+      }
+    })();
+
+    this.inFlightRequests.set(dedupeKey, execute);
+    try {
+      return await execute;
+    } finally {
+      this.inFlightRequests.delete(dedupeKey);
+    }
   }
 
   /**
@@ -568,8 +671,9 @@ export class AnilistService {
     try {
       const data: any = await this.requestWithTimeout(queryGql, variables);
       return data.Page;
-    } catch (error) {
-      this.logger.error(`Error searching manga "${query}":`, error);
+    } catch (error: any) {
+      if (error instanceof HttpException) throw error;
+      this.logger.error(`Error searching manga "${query}": ${error?.message || error}`);
       throw new HttpException(
         "Failed to fetch data from AniList",
         HttpStatus.BAD_GATEWAY,
@@ -670,6 +774,7 @@ export class AnilistService {
 
       return media;
     } catch (error: any) {
+      if (error instanceof HttpException) throw error;
       if (
         error?.response?.status === 404 || 
         error?.response?.errors?.[0]?.status === 404 || 
@@ -679,8 +784,7 @@ export class AnilistService {
         this.logger.debug(`AniList: Manga ${id} not found (404)`);
         return null;
       }
-      if (error instanceof HttpException) throw error;
-      this.logger.error(`Error fetching manga details for ID ${id}:`, error);
+      this.logger.error(`Error fetching manga details for ID ${id}: ${error?.message || error}`);
       throw new HttpException(
         "Manga not found on AniList",
         HttpStatus.NOT_FOUND,
@@ -736,10 +840,10 @@ export class AnilistService {
     try {
       const data: any = await this.requestWithTimeout(queryGql, { id });
       return data.Character;
-    } catch (error) {
+    } catch (error: any) {
+      if (error instanceof HttpException) throw error;
       this.logger.error(
-        `Error fetching character details for ID ${id}:`,
-        error,
+        `Error fetching character details for ID ${id}: ${error?.message || error}`,
       );
       throw new HttpException(
         "Character not found on AniList",
