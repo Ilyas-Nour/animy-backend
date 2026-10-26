@@ -22,6 +22,24 @@ export class JikanService {
     }
   }
 
+  async getTopManga(page = 1, limit = 25, filter?: string) {
+    try {
+      const params: any = { page, limit, sfw: true };
+      if (filter) params.filter = filter;
+      const res = await axios.get(`${this.baseUrl}/top/manga`, {
+        params,
+        timeout: 10000,
+      });
+      return {
+        data: res.data?.data || [],
+        pagination: res.data?.pagination || null,
+      };
+    } catch (e) {
+      this.logger.error("Jikan Top Manga failed", e.message);
+      return { data: [], pagination: null };
+    }
+  }
+
   async getUpcoming() {
     try {
       const res = await axios.get(`${this.baseUrl}/seasons/upcoming`, {
