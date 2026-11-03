@@ -3,6 +3,9 @@ import { PrismaService } from "../database/prisma.service";
 
 @Injectable()
 export class AdminService {
+  private settingsCache: { data: Record<string, any>; expiresAt: number } | null = null;
+  private settingsTableMissingLogged = false;
+
   constructor(private readonly prisma: PrismaService) {}
 
   async getStats() {
@@ -370,20 +373,39 @@ export class AdminService {
 
   // --- SYSTEM SETTINGS ---
   async getSettings() {
+    const now = Date.now();
+    if (this.settingsCache && now < this.settingsCache.expiresAt) {
+      return this.settingsCache.data;
+    }
+
     try {
       const settings = await this.prisma.systemSetting.findMany();
       const config: Record<string, any> = {};
       settings.forEach((s) => {
         config[s.key] = s.value;
       });
+      this.settingsCache = { data: config, expiresAt: now + 60_000 };
+      this.settingsTableMissingLogged = false;
       return config;
-    } catch (error) {
-      console.warn("[AdminStats] system_settings table might not exist, returning empty config.");
+    } catch (error: any) {
+      const isMissingTable =
+        error?.code === "P2021" ||
+        String(error?.message || "").includes("does not exist");
+      if (!this.settingsTableMissingLogged) {
+        console.warn("[AdminStats] system_settings table might not exist, returning empty config.");
+        if (isMissingTable) this.settingsTableMissingLogged = true;
+      }
+      // Cache empty config for 5 minutes when table is missing to avoid hammering DB
+      this.settingsCache = {
+        data: {},
+        expiresAt: now + (isMissingTable ? 5 * 60_000 : 15_000),
+      };
       return {};
     }
   }
 
   async updateSettings(settings: Record<string, any>, adminId: string) {
+    this.settingsCache = null;
     for (const [key, value] of Object.entries(settings)) {
       await this.prisma.systemSetting.upsert({
         where: { key },
