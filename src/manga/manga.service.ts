@@ -46,7 +46,13 @@ export class MangaService {
     else if (orderBy === "start_date")
       sortStr = sort === "desc" ? "START_DATE_DESC" : "START_DATE";
 
+    const cacheKey = `manga:search:${query || ""}:${page}:${limit}:${orderBy}:${sort}:${status || ""}`;
     try {
+      const cached = await this.cacheManager.get<any>(cacheKey);
+      if (cached && Array.isArray(cached.data) && cached.data.length > 0) {
+        return cached;
+      }
+
       const data = await Promise.race([
         this.anilistService.searchManga(
           query || "",
@@ -60,7 +66,7 @@ export class MangaService {
         ),
       ]);
 
-      return {
+      const result = {
         pagination: {
           last_visible_page: data.pageInfo.lastPage,
           has_next_page: data.pageInfo.hasNextPage,
@@ -76,40 +82,117 @@ export class MangaService {
           .map(this.mapAnilistToResponse)
           .filter((m: any) => m !== null),
       };
-    } catch (e) {
+
+      if (result.data.length > 0) {
+        await this.cacheManager.set(cacheKey, result, 5 * 60 * 1000);
+      }
+      return result;
+    } catch (e: any) {
       this.logger.warn(
-        `searchManga failed (AniList rate-limited or down): ${e.message}. Returning empty gracefully.`,
+        `searchManga failed (AniList rate-limited or down): ${e.message}. Trying Jikan/DB fallback.`,
       );
-      // Try Jikan fallback for search queries
-      if (query) {
-        try {
+      // Try Jikan fallback for search queries or default browse
+      try {
+        if (query) {
           const jikanResults = await this.jikanService.searchManga(
             query,
             Number(page),
             Number(limit),
           );
+          if (jikanResults.length > 0) {
+            const mapped = jikanResults
+              .map((m) => this.mapJikanToResponse(m))
+              .filter((m) => m !== null);
+            const fallbackResult = {
+              pagination: {
+                last_visible_page: 1,
+                has_next_page: false,
+                current_page: Number(page),
+                items: {
+                  count: mapped.length,
+                  total: mapped.length,
+                  per_page: Number(limit),
+                },
+              },
+              data: mapped,
+            };
+            await this.cacheManager.set(cacheKey, fallbackResult, 2 * 60 * 1000);
+            return fallbackResult;
+          }
+        } else {
+          const jikanTop = await this.jikanService.getTopManga(
+            Number(page),
+            Number(limit),
+          );
+          if (jikanTop.data.length > 0) {
+            const mapped = jikanTop.data
+              .map((m: any) => this.mapJikanToResponse(m))
+              .filter((m: any) => m !== null);
+            const fallbackResult = {
+              pagination: {
+                last_visible_page: jikanTop.pagination?.last_visible_page || 10,
+                has_next_page: jikanTop.pagination?.has_next_page ?? true,
+                current_page: Number(page),
+                items: {
+                  count: mapped.length,
+                  total: jikanTop.pagination?.items?.total || mapped.length,
+                  per_page: Number(limit),
+                },
+              },
+              data: mapped,
+            };
+            await this.cacheManager.set(cacheKey, fallbackResult, 2 * 60 * 1000);
+            return fallbackResult;
+          }
+        }
+      } catch (jikanErr: any) {
+        this.logger.error(
+          `Jikan searchManga fallback also failed: ${jikanErr.message}`,
+        );
+      }
+
+      // Final DB fallback so browse/search still returns cached manga
+      try {
+        const skip = (Number(page) - 1) * Number(limit);
+        const where: any = query
+          ? {
+              OR: [
+                { title: { contains: query, mode: "insensitive" } },
+                { titleEnglish: { contains: query, mode: "insensitive" } },
+              ],
+            }
+          : {};
+        const [dbItems, total] = await Promise.all([
+          this.prisma.manga.findMany({
+            where,
+            take: Number(limit),
+            skip,
+            orderBy:
+              orderBy === "score"
+                ? { score: sort === "asc" ? "asc" : "desc" }
+                : { popularity: sort === "asc" ? "desc" : "asc" },
+          }),
+          this.prisma.manga.count({ where }),
+        ]);
+        if (dbItems.length > 0) {
           return {
             pagination: {
-              last_visible_page: 1,
-              has_next_page: false,
+              last_visible_page: Math.max(1, Math.ceil(total / Number(limit))),
+              has_next_page: skip + dbItems.length < total,
               current_page: Number(page),
               items: {
-                count: jikanResults.length,
-                total: jikanResults.length,
+                count: dbItems.length,
+                total,
                 per_page: Number(limit),
               },
             },
-            data: jikanResults
-              .map((m) => this.mapJikanToResponse(m))
-              .filter((m) => m !== null),
+            data: dbItems.map((m) => this.mapDbToResponse(m)),
           };
-        } catch (jikanErr) {
-          this.logger.error(
-            `Jikan searchManga fallback also failed: ${jikanErr.message}`,
-          );
         }
+      } catch (dbErr: any) {
+        this.logger.warn(`DB searchManga fallback failed: ${dbErr.message}`);
       }
-      // Return empty — home service's extractData fallback will use stale cache
+
       return {
         pagination: {
           last_visible_page: 1,
@@ -123,6 +206,13 @@ export class MangaService {
   }
 
   async getMangaById(id: number) {
+    if (!id || isNaN(id)) {
+      throw new HttpException("Invalid manga ID", HttpStatus.BAD_REQUEST);
+    }
+    const cacheKey = `manga:${id}`;
+    const cachedResponse = await this.cacheManager.get<any>(cacheKey);
+    if (cachedResponse) return cachedResponse;
+
     try {
       // 1. Check Database
       const cachedManga = await this.prisma.manga.findUnique({ where: { id } });
@@ -130,15 +220,25 @@ export class MangaService {
 
       if (
         cachedManga &&
-        cachedManga.lastUpdated > sevenDaysAgo &&
         cachedManga.imageUrl &&
         cachedManga.synopsis &&
         Array.isArray(cachedManga.characters) &&
         cachedManga.characters.length > 0 &&
         cachedManga.characters.some((c: any) => c?.character?.name || c?.name)
       ) {
-        this.logger.debug(`DB HIT: Manga ${id}`);
-        return this.mapDbToResponse(cachedManga);
+        const resp = this.mapDbToResponse(cachedManga);
+        await this.cacheManager.set(cacheKey, resp, 3600000);
+        if (cachedManga.lastUpdated > sevenDaysAgo) {
+          this.logger.debug(`DB HIT: Manga ${id}`);
+          return resp;
+        }
+        // Stale-While-Revalidate: return cached DB data immediately and refresh in background
+        this.logger.debug(`DB STALE (SWR): Manga ${id} -> Returning cached, refreshing in background`);
+        this.anilistService
+          .getMangaById(id)
+          .then((fresh) => (fresh ? this.saveMangaToDb(fresh) : null))
+          .catch(() => {});
+        return resp;
       }
 
       this.logger.debug(`DB STALE/MISS: Manga ${id} -> Fetching AniList`);
@@ -152,9 +252,11 @@ export class MangaService {
         throw new HttpException("Not found on AniList", HttpStatus.NOT_FOUND);
       await this.saveMangaToDb(data);
 
-      return this.mapAnilistToResponse(data);
-    } catch (error) {
-      this.logger.error(`Error fetching manga ${id}`, error);
+      const mapped = this.mapAnilistToResponse(data);
+      await this.cacheManager.set(cacheKey, mapped, 3600000);
+      return mapped;
+    } catch (error: any) {
+      this.logger.warn(`Error fetching manga ${id}: ${error?.message || error}`);
       // Fallback to DB
       const cached = await this.prisma.manga.findUnique({ where: { id } });
       if (cached) return this.mapDbToResponse(cached);
@@ -234,6 +336,19 @@ export class MangaService {
 
   async getMangaCharacters(id: number) {
     try {
+      const cachedManga = await this.prisma.manga.findUnique({
+        where: { id },
+        select: { characters: true },
+      });
+      if (
+        cachedManga &&
+        Array.isArray(cachedManga.characters) &&
+        cachedManga.characters.length > 0 &&
+        cachedManga.characters.some((c: any) => c?.character?.name || c?.name)
+      ) {
+        return cachedManga.characters;
+      }
+
       let data = await this.anilistService.getMangaById(id);
       if (!data) {
         data = await this.anilistService.getMangaById(id, true);
