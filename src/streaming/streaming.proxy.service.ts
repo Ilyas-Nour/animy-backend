@@ -59,15 +59,25 @@ export class StreamingProxyService {
 
       // Default to hianime referer if none provided
       const finalReferer = referer || "https://hianime.to/";
+      let refererOrigin = origin;
+      try {
+        refererOrigin = new URL(finalReferer).origin;
+      } catch {
+        refererOrigin = origin;
+      }
+
+      const isMangaDex =
+        url.includes("mangadex.org") || url.includes("mangadex.network");
 
       const headers: any = {
         Referer: finalReferer,
-        "User-Agent":
-          req?.headers?.["user-agent"] ||
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "User-Agent": isMangaDex
+          ? "curl/7.88.1"
+          : req?.headers?.["user-agent"] ||
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         Accept: "*/*",
         "Accept-Language": "en-US,en;q=0.9",
-        Origin: new URL(finalReferer).origin,
+        Origin: refererOrigin,
       };
 
       // Forward Range header if present (crucial for some players/CDNs)
@@ -138,6 +148,10 @@ export class StreamingProxyService {
                 finalReferer,
                 proxyBaseUrl,
               );
+              res.removeHeader("Content-Encoding");
+              res.removeHeader("Content-Length");
+              res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+              res.setHeader("Cache-Control", "public, max-age=30");
               res.send(rewrittenManifest);
               resolve(true);
             } catch (err) {
