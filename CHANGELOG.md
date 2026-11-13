@@ -4,3 +4,4 @@
 - [2026-11-01] (backend): audit HLS proxy headers and CORS preflight behavior
 - [2026-11-05] (backend): refine error handling for upstream 429 responses
 - [2026-11-09] (backend): tune cache TTLs and rate-limit thresholds
+- [2026-11-13] (backend): optimize manga chapter resolution order
