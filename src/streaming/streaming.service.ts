@@ -351,89 +351,80 @@ export class StreamingService {
       }
 
       // ──────────────────────────────────────────────────────────────────────
-      // TIER 0: Witanime native extraction (Arabic CDN, highest quality)
-      // Uses AniList ID → MAL-Sync → Witanime slug resolution with DB caching
+      // TIER 0 (Witanime) & TIER 3 (Consumet Native) in parallel for fast response
       // ──────────────────────────────────────────────────────────────────────
-      {
-        try {
-          const witanimeStreams = await Promise.race([
-            !isNaN(anilistId) && anilistId > 0
-              ? this.witanimeExtractor.extractEpisodeStreamsByAnilistId(
-                  anilistId,
-                  epNum,
-                  title,
-                )
-              : title
-                ? this.witanimeExtractor.extractEpisodeStreams(title, epNum)
-                : Promise.resolve([]),
-            new Promise<any[]>((resolve) =>
-              setTimeout(() => resolve([]), 12000),
-            ),
-          ]);
+      const witanimePromise = Promise.race([
+        !isNaN(anilistId) && anilistId > 0
+          ? this.witanimeExtractor.extractEpisodeStreamsByAnilistId(
+              anilistId,
+              epNum,
+              title,
+            )
+          : title
+            ? this.witanimeExtractor.extractEpisodeStreams(title, epNum)
+            : Promise.resolve([]),
+        new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 12000)),
+      ]).catch((e) => {
+        this.logger.warn(`Witanime Tier 0 failed: ${e?.message}`);
+        return [] as any[];
+      });
 
-          // Reverse the array to maintain the order when unshifting
-          const reversedStreams = [...witanimeStreams].reverse();
+      const nativePromise = title
+        ? Promise.race([
+            this.extractNativeSources(title, epNum, anilistId, proxyBaseUrl),
+            new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 12000)),
+          ]).catch(() => [] as any[])
+        : Promise.resolve([] as any[]);
 
-          for (const stream of reversedStreams) {
-            if (stream.isNative && stream.streamUrl) {
-              // Native .m3u8 proxy through our server or Cloudflare to handle CORS
-              let proxiedUrl = stream.streamUrl;
-              if (process.env.CLOUDFLARE_PROXY_URL) {
-                proxiedUrl = `${process.env.CLOUDFLARE_PROXY_URL}?url=${encodeURIComponent(stream.streamUrl)}&referer=${encodeURIComponent(stream.referer || "https://witanime.you/")}`;
-              } else if (proxyBaseUrl) {
-                proxiedUrl = `${proxyBaseUrl}/${encodeURIComponent(stream.streamUrl)}?referer=${encodeURIComponent(stream.referer || "https://witanime.you/")}`;
-              }
+      const [witanimeStreams, nativeServers] = await Promise.all([
+        witanimePromise,
+        nativePromise,
+      ]);
 
-              servers.unshift({
-                name: `Witanime ${stream.quality || "HD"} (${stream.provider.replace("witanime-", "")})`,
-                url: proxiedUrl,
-                sources: [
-                  {
-                    url: proxiedUrl,
-                    quality: stream.quality || "auto",
-                    isM3U8: true,
-                  },
-                ],
-                provider: stream.provider,
-                isNative: true,
-                headers: {
-                  Referer: stream.referer || "https://witanime.you/",
-                },
-              });
-            } else if (stream.embedUrl) {
-              // Embed-only server (ok.ru, videa, etc.) — renderable as iframe
-              servers.unshift({
-                name: `Witanime ${stream.quality || "HD"} (${stream.provider.replace("witanime-", "")})`,
-                url: stream.embedUrl,
-                provider: stream.provider,
-                isNative: false,
-              });
-            }
+      const reversedStreams = [...witanimeStreams].reverse();
+      for (const stream of reversedStreams) {
+        if (stream.isNative && stream.streamUrl) {
+          let proxiedUrl = stream.streamUrl;
+          if (process.env.CLOUDFLARE_PROXY_URL) {
+            proxiedUrl = `${process.env.CLOUDFLARE_PROXY_URL}?url=${encodeURIComponent(stream.streamUrl)}&referer=${encodeURIComponent(stream.referer || "https://witanime.you/")}`;
+          } else if (proxyBaseUrl) {
+            proxiedUrl = `${proxyBaseUrl}/${encodeURIComponent(stream.streamUrl)}?referer=${encodeURIComponent(stream.referer || "https://witanime.you/")}`;
           }
 
-          this.logger.log(
-            `Witanime Tier 0: ${witanimeStreams.length} servers extracted`,
-          );
-        } catch (e) {
-          this.logger.warn(`Witanime Tier 0 failed: ${e.message}`);
+          servers.unshift({
+            name: `Witanime ${stream.quality || "HD"} (${stream.provider.replace("witanime-", "")})`,
+            url: proxiedUrl,
+            sources: [
+              {
+                url: proxiedUrl,
+                quality: stream.quality || "auto",
+                isM3U8: true,
+              },
+            ],
+            provider: stream.provider,
+            isNative: true,
+            headers: {
+              Referer: stream.referer || "https://witanime.you/",
+            },
+          });
+        } else if (stream.embedUrl) {
+          servers.unshift({
+            name: `Witanime ${stream.quality || "HD"} (${stream.provider.replace("witanime-", "")})`,
+            url: stream.embedUrl,
+            provider: stream.provider,
+            isNative: false,
+          });
         }
       }
 
-      // ──────────────────────────────────────────────────────────────────────
-      // TIER 3: Native .m3u8 extraction via consumet (Best quality)
-      // ──────────────────────────────────────────────────────────────────────
-      if (title) {
-        try {
-          const nativeServers = await Promise.race([
-            this.extractNativeSources(title, epNum, anilistId, proxyBaseUrl),
-            new Promise<any[]>((resolve) =>
-              setTimeout(() => resolve([]), 15000),
-            ),
-          ]);
-          if (nativeServers.length > 0) {
-            servers.unshift(...nativeServers);
-          }
-        } catch (e) {}
+      if (witanimeStreams.length > 0) {
+        this.logger.log(
+          `Witanime Tier 0: ${witanimeStreams.length} servers extracted`,
+        );
+      }
+
+      if (nativeServers.length > 0) {
+        servers.unshift(...nativeServers);
       }
 
       const response = {
@@ -454,7 +445,7 @@ export class StreamingService {
         await this.cacheService.cacheLinks(
           anilistId,
           epNum,
-          "mesh-v12",
+          `mesh-v12-${cleanSubDub}`,
           response,
           3,
         );
@@ -497,107 +488,112 @@ export class StreamingService {
 
       if (!searchResults?.length) return [];
 
-      // 1. AnimePahe (Most reliable native source)
+      // Run all native provider extractions in parallel for speed & resilience
       const paheResult = searchResults.find((r) => r.provider === "animepahe");
-      if (paheResult) {
+      const anifyResult = searchResults.find((r) => r.provider === "anify");
+      const hiResult = searchResults.find((r) => r.provider === "hianime");
+
+      const paheTask = (async () => {
+        if (!paheResult) return null;
         try {
           const paheEpId = await this.consumetService.resolveEpisodeId(
             paheResult.id,
             epNum,
             "animepahe",
           );
-          if (paheEpId) {
-            const sources = await this.consumetService.getEpisodeSources(
-              paheEpId,
-              "animepahe",
-            );
-            if (sources?.sources?.length) {
-              const paheReferer =
-                sources.headers?.Referer || "https://animepahe.com/";
-              const proxiedSources = sources.sources.map((s: any) => ({
-                ...s,
-                url: toProxiedUrl(s.url, paheReferer),
-              }));
-              nativeServers.push({
-                name: "Native 1 (AnimePahe)",
-                url: proxiedSources[0].url,
-                sources: proxiedSources,
-                subtitles: sources.subtitles || [],
-                provider: "animepahe",
-                isNative: true,
-                headers: sources.headers,
-              });
-              this.logger.log(
-                `Native AnimePahe extraction SUCCESS for EP${epNum}`,
-              );
-            }
-          }
-        } catch (e) {}
-      }
+          if (!paheEpId) return null;
+          const sources = await this.consumetService.getEpisodeSources(
+            paheEpId,
+            "animepahe",
+          );
+          if (!sources?.sources?.length) return null;
+          const paheReferer =
+            sources.headers?.Referer || "https://animepahe.com/";
+          const proxiedSources = sources.sources.map((s: any) => ({
+            ...s,
+            url: toProxiedUrl(s.url, paheReferer),
+          }));
+          this.logger.log(`Native AnimePahe extraction SUCCESS for EP${epNum}`);
+          return {
+            name: "Native 1 (AnimePahe)",
+            url: proxiedSources[0].url,
+            sources: proxiedSources,
+            subtitles: sources.subtitles || [],
+            provider: "animepahe",
+            isNative: true,
+            headers: sources.headers,
+          };
+        } catch {
+          return null;
+        }
+      })();
 
-      // 2. Anify (Fastest .m3u8 provider)
-      const anifyResult = searchResults.find((r) => r.provider === "anify");
-      if (anifyResult) {
+      const anifyTask = (async () => {
+        if (!anifyResult) return null;
         try {
           const res = await axios.get(
             `https://api.anify.tv/sources?id=${anifyResult.id}&episodeNumber=${epNum}&providerId=gogoanime&watchId=${anifyResult.id}&subType=sub`,
             { timeout: 6000 },
           );
-          if (res.data?.sources?.length) {
-            const sources = res.data.sources.map((s: any) => ({
-              url: toProxiedUrl(s.url, "https://anify.tv/"),
-              quality: s.quality,
-              isM3U8: s.url.includes(".m3u8"),
-            }));
-            nativeServers.push({
-              name: "Native 2 (Anify - High Speed)",
-              url: sources[0].url,
-              sources,
-              subtitles: res.data.subtitles || [],
-              provider: "anify",
-              isNative: true,
-              headers: { Referer: "https://anify.tv/" },
-            });
-            this.logger.log(`Native Anify extraction SUCCESS for EP${epNum}`);
-          }
-        } catch (e) {}
-      }
-      // 3. HiAnime (Zoro - High Quality Subs)
-      const hiResult = searchResults.find((r) => r.provider === "hianime");
-      if (hiResult) {
+          if (!res.data?.sources?.length) return null;
+          const sources = res.data.sources.map((s: any) => ({
+            url: toProxiedUrl(s.url, "https://anify.tv/"),
+            quality: s.quality,
+            isM3U8: s.url.includes(".m3u8"),
+          }));
+          this.logger.log(`Native Anify extraction SUCCESS for EP${epNum}`);
+          return {
+            name: "Native 2 (Anify - High Speed)",
+            url: sources[0].url,
+            sources,
+            subtitles: res.data.subtitles || [],
+            provider: "anify",
+            isNative: true,
+            headers: { Referer: "https://anify.tv/" },
+          };
+        } catch {
+          return null;
+        }
+      })();
+
+      const hiTask = (async () => {
+        if (!hiResult) return null;
         try {
           const hiEpId = await this.consumetService.resolveEpisodeId(
             hiResult.id,
             epNum,
             "hianime",
           );
-          if (hiEpId) {
-            const sources = await this.consumetService.getEpisodeSources(
-              hiEpId,
-              "hianime",
-            );
-            if (sources?.sources?.length) {
-              const hiReferer =
-                sources.headers?.Referer || "https://hianime.to/";
-              const proxiedSources = sources.sources.map((s: any) => ({
-                ...s,
-                url: toProxiedUrl(s.url, hiReferer),
-              }));
-              nativeServers.push({
-                name: "Native 3 (HiAnime - Clean)",
-                url: proxiedSources[0].url,
-                sources: proxiedSources,
-                subtitles: sources.subtitles || [],
-                provider: "hianime",
-                isNative: true,
-                headers: sources.headers,
-              });
-              this.logger.log(
-                `Native HiAnime extraction SUCCESS for EP${epNum}`,
-              );
-            }
-          }
-        } catch (e) {}
+          if (!hiEpId) return null;
+          const sources = await this.consumetService.getEpisodeSources(
+            hiEpId,
+            "hianime",
+          );
+          if (!sources?.sources?.length) return null;
+          const hiReferer =
+            sources.headers?.Referer || "https://hianime.to/";
+          const proxiedSources = sources.sources.map((s: any) => ({
+            ...s,
+            url: toProxiedUrl(s.url, hiReferer),
+          }));
+          this.logger.log(`Native HiAnime extraction SUCCESS for EP${epNum}`);
+          return {
+            name: "Native 3 (HiAnime - Clean)",
+            url: proxiedSources[0].url,
+            sources: proxiedSources,
+            subtitles: sources.subtitles || [],
+            provider: "hianime",
+            isNative: true,
+            headers: sources.headers,
+          };
+        } catch {
+          return null;
+        }
+      })();
+
+      const extracted = await Promise.all([paheTask, anifyTask, hiTask]);
+      for (const srv of extracted) {
+        if (srv) nativeServers.push(srv);
       }
     } catch (e) {
       this.logger.warn(`Native extraction failed: ${e.message}`);
