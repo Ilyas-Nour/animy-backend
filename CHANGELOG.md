@@ -5,3 +5,4 @@
 - [2026-11-05] (backend): refine error handling for upstream 429 responses
 - [2026-11-09] (backend): tune cache TTLs and rate-limit thresholds
 - [2026-11-13] (backend): optimize manga chapter resolution order
+- [2026-11-17] (backend): audit database query paths and connection pooling
